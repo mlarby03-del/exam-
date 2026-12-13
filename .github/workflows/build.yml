@@ -1,0 +1,975 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create project files
+        run: |
+          set -e
+          mkdir -p app/src/main/java/dz/nokat/voice/
+          cat > settings.gradle <<'EOF_F'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "nokat"
+          include ':app'
+          EOF_F
+          cat > gradle.properties <<'EOF_F'
+          org.gradle.jvmargs=-Xmx2g
+          EOF_F
+          cat > build.gradle <<'EOF_F'
+          plugins { id 'com.android.application' version '8.5.2' apply false }
+          EOF_F
+          cat > app/build.gradle <<'EOF_F'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'dz.nokat.voice'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'dz.nokat.voice'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          tasks.withType(JavaCompile).configureEach { options.encoding = 'UTF-8' }
+          EOF_F
+          cat > app/src/main/AndroidManifest.xml <<'EOF_F'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+              <queries>
+                  <intent><action android:name="android.speech.RecognitionService" /></intent>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+              </queries>
+              <application android:label="نقاطي" android:supportsRtl="true"
+                  android:theme="@android:style/Theme.DeviceDefault.DayNight">
+                  <activity android:name=".MainActivity" android:exported="true"
+                      android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_F
+          cat > app/src/main/java/dz/nokat/voice/Core.java <<'EOF_F'
+          package dz.nokat.voice;
+
+          import java.io.*;
+          import java.math.BigDecimal;
+          import java.util.*;
+          import java.util.regex.*;
+          import java.util.zip.*;
+
+          /** قراءة ملف النقاط وتعديله دون المساس بباقي محتواه، وفهم النقطة المنطوقة. */
+          public final class Core {
+
+              public static final class Student {
+                  public int row;
+                  public String name = "", birth = "";
+                  public final Map<String, String> values = new HashMap<>();
+              }
+
+              public static final class Sheet {
+                  public String name, path, xml, title = "";
+                  public final List<String> cols = new ArrayList<>();
+                  public final List<String> labels = new ArrayList<>();
+                  public final List<Student> students = new ArrayList<>();
+              }
+
+              private static final Pattern ROW = Pattern.compile("<((?:\\w+:)?)row\\b([^>]*?)(?:/>|>(.*?)</(?:\\w+:)?row>)", Pattern.DOTALL);
+              private static final Pattern CELL = Pattern.compile("<((?:\\w+:)?)c\\b([^>]*?)(?:/>|>(.*?)</(?:\\w+:)?c>)", Pattern.DOTALL);
+              private static final Pattern VAL = Pattern.compile("<(?:\\w+:)?v\\b[^>]*>(.*?)</(?:\\w+:)?v>", Pattern.DOTALL);
+              private static final Pattern TXT = Pattern.compile("<(?:\\w+:)?t\\b[^>]*?(?:/>|>(.*?)</(?:\\w+:)?t>)", Pattern.DOTALL);
+
+              public static final class Book {
+                  private final LinkedHashMap<String, byte[]> files = new LinkedHashMap<>();
+                  private final List<String> shared = new ArrayList<>();
+                  public final List<Sheet> sheets = new ArrayList<>();
+
+                  public Book(byte[] data) throws IOException {
+                      ZipInputStream in = new ZipInputStream(new ByteArrayInputStream(data));
+                      for (ZipEntry e; (e = in.getNextEntry()) != null; ) files.put(e.getName(), readAll(in));
+                      if (!files.containsKey("xl/workbook.xml")) throw new IOException("الملف ليس بصيغة xlsx");
+                      String ss = text("xl/sharedStrings.xml");
+                      Matcher si = Pattern.compile("<(?:\\w+:)?si\\b[^>]*?(?:/>|>(.*?)</(?:\\w+:)?si>)", Pattern.DOTALL).matcher(ss);
+                      while (si.find()) shared.add(texts(si.group(1)));
+
+                      Map<String, String> rels = new HashMap<>();
+                      Matcher r = Pattern.compile("<(?:\\w+:)?Relationship\\b([^>]*)>").matcher(text("xl/_rels/workbook.xml.rels"));
+                      while (r.find()) rels.put(attr(r.group(1), "Id"), attr(r.group(1), "Target"));
+                      Matcher s = Pattern.compile("<(?:\\w+:)?sheet\\b([^>]*)>").matcher(text("xl/workbook.xml"));
+                      while (s.find()) {
+                          String target = rels.get(attr(s.group(1), "r:id"));
+                          if (target == null) continue;
+                          Sheet sh = new Sheet();
+                          sh.name = unescape(attr(s.group(1), "name"));
+                          sh.path = target.startsWith("/") ? target.substring(1) : "xl/" + target;
+                          sh.xml = text(sh.path);
+                          parse(sh);
+                          if (!sh.students.isEmpty() && !sh.cols.isEmpty()) sheets.add(sh);
+                      }
+                      if (sheets.isEmpty()) throw new IOException("لم أجد قائمة تلاميذ في الملف (سطر matricule)");
+                  }
+
+                  private void parse(Sheet sh) {
+                      Map<String, String> head = null;
+                      boolean wantLabels = false;
+                      String nomCol = "B", prenomCol = "C", dateCol = "D";
+                      Matcher rm = ROW.matcher(sh.xml);
+                      while (rm.find()) {
+                          String n = attr(rm.group(2), "r");
+                          if (n == null || rm.group(3) == null) continue;
+                          Map<String, String> cells = new LinkedHashMap<>();
+                          Matcher cm = CELL.matcher(rm.group(3));
+                          while (cm.find()) {
+                              String ref = attr(cm.group(2), "r");
+                              if (ref != null) cells.put(ref.replaceAll("[0-9]", ""), value(cm.group(2), cm.group(3)));
+                          }
+                          if (head == null) {
+                              for (String v : cells.values()) {
+                                  if (v.contains("الفوج التربوي")) {
+                                      String t = v.substring(v.indexOf("الفوج التربوي") + "الفوج التربوي".length());
+                                      int end = t.indexOf("مادة");
+                                      if (end > 0) t = t.substring(0, end);
+                                      sh.title = t.replace(":", " ").trim().replaceAll("\\s+", " ");
+                                  }
+                              }
+                              String a = cells.get("A");
+                              if (a != null && a.trim().equalsIgnoreCase("matricule")) {
+                                  head = cells;
+                                  wantLabels = true;
+                                  for (Map.Entry<String, String> e : cells.entrySet()) {
+                                      String h = e.getValue().trim().toLowerCase(Locale.ROOT);
+                                      if (h.equals("nom")) nomCol = e.getKey();
+                                      else if (h.equals("prenom")) prenomCol = e.getKey();
+                                      else if (h.equals("date_n")) dateCol = e.getKey();
+                                      else if (h.matches("[0-9]+")) sh.cols.add(e.getKey());
+                                  }
+                                  for (String c : sh.cols) sh.labels.add(head.get(c));
+                              }
+                              continue;
+                          }
+                          String id = cells.containsKey("A") ? cells.get("A").trim() : "";
+                          if (!id.matches("[0-9][0-9.E+]*")) {
+                              if (wantLabels) {
+                                  for (int i = 0; i < sh.cols.size(); i++) {
+                                      String v = cells.get(sh.cols.get(i));
+                                      if (v != null && !v.trim().isEmpty()) sh.labels.set(i, v.trim());
+                                  }
+                                  wantLabels = false;
+                              }
+                              continue;
+                          }
+                          Student st = new Student();
+                          st.row = Integer.parseInt(n);
+                          st.name = (get(cells, nomCol) + " " + get(cells, prenomCol)).trim().replaceAll("\\s+", " ");
+                          st.birth = get(cells, dateCol);
+                          for (String c : sh.cols) st.values.put(c, get(cells, c).trim());
+                          sh.students.add(st);
+                      }
+                  }
+
+                  private String value(String attrs, String inner) {
+                      if (inner == null) return "";
+                      String type = attr(attrs, "t");
+                      if ("inlineStr".equals(type)) return texts(inner);
+                      Matcher v = VAL.matcher(inner);
+                      if (!v.find()) return "";
+                      if ("s".equals(type)) {
+                          int i = Integer.parseInt(v.group(1).trim());
+                          return i >= 0 && i < shared.size() ? shared.get(i) : "";
+                      }
+                      return unescape(v.group(1));
+                  }
+
+                  /** value = رقم مثل "15.5" أو نص فارغ لمسح الخانة. */
+                  public void set(Sheet sh, Student st, String col, String value) {
+                      Matcher rm = ROW.matcher(sh.xml);
+                      while (rm.find()) {
+                          if (!String.valueOf(st.row).equals(attr(rm.group(2), "r"))) continue;
+                          String p = rm.group(1);
+                          String inner = rm.group(3) == null ? "" : rm.group(3);
+                          String ref = col + st.row;
+                          int from = -1, to = -1, insert = inner.length();
+                          String style = null;
+                          Matcher cm = CELL.matcher(inner);
+                          while (cm.find()) {
+                              String cr = attr(cm.group(2), "r");
+                              if (cr == null) continue;
+                              if (cr.equals(ref)) {
+                                  from = cm.start();
+                                  to = cm.end();
+                                  style = attr(cm.group(2), "s");
+                                  break;
+                              }
+                              if (colIndex(cr.replaceAll("[0-9]", "")) > colIndex(col)) {
+                                  insert = cm.start();
+                                  break;
+                              }
+                          }
+                          String open = "<" + p + "c r=\"" + ref + "\"" + (style == null ? "" : " s=\"" + style + "\"");
+                          String cell = value.isEmpty() ? open + "/>" : open + "><" + p + "v>" + value + "</" + p + "v></" + p + "c>";
+                          if (from < 0) { from = insert; to = insert; }
+                          String newInner = inner.substring(0, from) + cell + inner.substring(to);
+                          String row = "<" + p + "row" + rm.group(2) + ">" + newInner + "</" + p + "row>";
+                          sh.xml = sh.xml.substring(0, rm.start()) + row + sh.xml.substring(rm.end());
+                          st.values.put(col, value);
+                          return;
+                      }
+                  }
+
+                  public byte[] save() throws IOException {
+                      for (Sheet sh : sheets) files.put(sh.path, sh.xml.getBytes("UTF-8"));
+                      ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                      try (ZipOutputStream out = new ZipOutputStream(bytes)) {
+                          for (Map.Entry<String, byte[]> e : files.entrySet()) {
+                              out.putNextEntry(new ZipEntry(e.getKey()));
+                              out.write(e.getValue());
+                              out.closeEntry();
+                          }
+                      }
+                      return bytes.toByteArray();
+                  }
+
+                  private String text(String path) throws IOException {
+                      byte[] b = files.get(path);
+                      return b == null ? "" : new String(b, "UTF-8");
+                  }
+              }
+
+              public static byte[] readAll(InputStream in) throws IOException {
+                  ByteArrayOutputStream out = new ByteArrayOutputStream();
+                  byte[] buf = new byte[8192];
+                  for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+                  return out.toByteArray();
+              }
+
+              private static String get(Map<String, String> m, String k) {
+                  String v = m.get(k);
+                  return v == null ? "" : v;
+              }
+
+              private static int colIndex(String col) {
+                  int n = 0;
+                  for (int i = 0; i < col.length(); i++) n = n * 26 + (col.charAt(i) - 'A' + 1);
+                  return n;
+              }
+
+              private static String attr(String attrs, String name) {
+                  Matcher m = Pattern.compile("(?<![\\w:])" + name + "\\s*=\\s*\"([^\"]*)\"").matcher(attrs);
+                  return m.find() ? m.group(1) : null;
+              }
+
+              private static String texts(String xml) {
+                  if (xml == null) return "";
+                  xml = xml.replaceAll("(?s)<(?:\\w+:)?rPh\\b.*?</(?:\\w+:)?rPh>", "");
+                  StringBuilder sb = new StringBuilder();
+                  Matcher m = TXT.matcher(xml);
+                  while (m.find()) if (m.group(1) != null) sb.append(unescape(m.group(1)));
+                  return sb.toString();
+              }
+
+              private static String unescape(String s) {
+                  Matcher m = Pattern.compile("&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);").matcher(s);
+                  StringBuffer out = new StringBuffer();
+                  while (m.find()) {
+                      String e = m.group(1), r;
+                      if (e.startsWith("#x")) r = new String(Character.toChars(Integer.parseInt(e.substring(2), 16)));
+                      else if (e.startsWith("#")) r = new String(Character.toChars(Integer.parseInt(e.substring(1))));
+                      else r = e.equals("amp") ? "&" : e.equals("lt") ? "<" : e.equals("gt") ? ">" : e.equals("quot") ? "\"" : "'";
+                      m.appendReplacement(out, Matcher.quoteReplacement(r));
+                  }
+                  m.appendTail(out);
+                  return out.toString();
+              }
+
+              // ───────────── فهم النقطة المنطوقة ─────────────
+
+              private static final Map<String, Integer> WORDS = new HashMap<>();
+              private static void words(int v, String list) {
+                  for (String w : list.split(" ")) WORDS.put(w, v);
+              }
+              static {
+                  words(0, "صفر زيرو zero");
+                  words(1, "واحد وحد وحده واحده un");
+                  words(2, "اثنين اثنان اتنين ثنين اثنا اثني زوج جوج deux");
+                  words(3, "ثلاثه تلاته ثلاث تلات trois");
+                  words(4, "اربعه ربعه اربع quatre");
+                  words(5, "خمسه خمس cinq");
+                  words(6, "سته ست six");
+                  words(7, "سبعه سبع sept");
+                  words(8, "ثمانيه تمانيه ثمنيه تمنيه ثمان huit");
+                  words(9, "تسعه تسع neuf");
+                  words(10, "عشره عشر dix");
+                  words(11, "حداش احداش حدعش onze");
+                  words(12, "طناش اطناش اثناش تناش طناعش douze");
+                  words(13, "تلطاش ثلطاش تلتاش ثلتاش تلطعش treize");
+                  words(14, "ربعطاش اربعطاش ربعتاش اربعتاش ربعطعش quatorze");
+                  words(15, "خمسطاش خمستاش خمسطعش خمصطاش quinze");
+                  words(16, "سطاش ستاش سطعش ستطاش seize");
+                  words(17, "سبعطاش سبعتاش سبعطعش");
+                  words(18, "ثمنطاش تمنطاش تمنتاش ثمنتاش تمنطعش");
+                  words(19, "تسعطاش تسعتاش تسعطعش");
+                  words(20, "عشرين vingt");
+
+                  words(50, "خمسين cinquante");
+                  words(70, "سبعين");
+                  WORDS.remove("");
+              }
+
+              static String normalize(String s) {
+                  StringBuilder sb = new StringBuilder();
+                  for (char c : s.toLowerCase(Locale.ROOT).toCharArray()) {
+                      if (c >= '\u064B' && c <= '\u0652' || c == '\u0640') continue;
+                      if (c >= '\u0660' && c <= '\u0669') c = (char) ('0' + c - '\u0660');
+                      else if (c >= '\u06F0' && c <= '\u06F9') c = (char) ('0' + c - '\u06F0');
+                      else if (c == 'أ' || c == 'إ' || c == 'آ') c = 'ا';
+                      else if (c == 'ة') c = 'ه';
+                      else if (c == 'ى') c = 'ي';
+                      else if (c == 'é' || c == 'è') c = 'e';
+                      else if (c == '\u066B') c = '.';
+                      else if (c == '-' || c == '؟' || c == '!') c = ' ';
+                      sb.append(c);
+                  }
+                  return sb.toString().replaceAll("([0-9])\\s*[,.]\\s*([0-9])", "$1.$2")
+                          .replaceAll("[.،,](?![0-9])", " ").trim().replaceAll("\\s+", " ");
+              }
+
+              private static boolean known(String w) {
+                  return WORDS.containsKey(w) || w.matches("[0-9]+(\\.[0-9]+)?")
+                          || w.matches("نص|نصف|ربع|demi|فاصل|فاصله|virgule");
+              }
+
+              /** يرجع النقطة (0 إلى 20) بصيغة "15.5"، أو null إذا لم تكن الجملة نقطة واضحة. */
+              public static String grade(String spoken) {
+                  List<String> t = new ArrayList<>();
+                  for (String w : normalize(spoken).split(" ")) {
+                      if (w.equals("و") || w.equals("et") || w.equals("نقطه") || w.isEmpty()) continue;
+                      if (!known(w) && w.startsWith("و") && known(w.substring(1))) w = w.substring(1);
+                      t.add(w);
+                  }
+                  if (t.isEmpty()) return null;
+                  int[] i = {0};
+                  Double whole = number(t, i);
+                  if (whole == null) return null;
+                  double v = whole;
+                  while (i[0] < t.size()) {
+                      String w = t.get(i[0]++);
+                      if (v != Math.floor(v)) return null;
+                      if (w.matches("نص|نصف|demi|0\\.5")) v += 0.5;
+                      else if (w.equals("ربع") || w.equals("0.25")) v += 0.25;
+                      else if (w.equals("الا") && i[0] < t.size() && t.get(i[0]).equals("ربع")) { i[0]++; v -= 0.25; }
+                      else if (w.matches("فاصل|فاصله|virgule")) {
+                          String rest = join(t, i[0]);
+                          if (rest.matches("5|50|خمسه|خمس|خمسين|cinq|cinquante")) v += 0.5;
+                          else if (rest.matches("25|خمسه عشرين|خمس عشرين|vingt cinq")) v += 0.25;
+                          else if (rest.matches("75|خمسه سبعين|خمس سبعين|soixante quinze")) v += 0.75;
+                          else return null;
+                          break;
+                      } else if (w.matches("25|50|75")) v += Integer.parseInt(w) / 100.0;
+                      else return null;
+                  }
+                  if (v < 0 || v > 20) return null;
+                  return BigDecimal.valueOf(v).stripTrailingZeros().toPlainString();
+              }
+
+              private static Double number(List<String> t, int[] i) {
+                  String w = t.get(i[0]++);
+                  if (w.matches("[0-9]+(\\.[0-9]+)?")) {
+                      double d = Double.parseDouble(w);
+                      return d * 4 == Math.floor(d * 4) ? d : null;
+                  }
+                  Integer n = WORDS.get(w);
+                  if (n == null) return null;
+                  if (i[0] < t.size()) {
+                      String next = t.get(i[0]);
+                      // ثلاثة عشر، اثنا عشر
+                      if (n >= 1 && n <= 9 && (next.equals("عشر") || next.equals("عشره"))) { i[0]++; return n + 10.0; }
+                      // dix sept
+                      Integer m = WORDS.get(next);
+                      if (w.equals("dix") && m != null && m >= 7 && m <= 9) { i[0]++; return 10.0 + m; }
+                  }
+                  if (w.equals("un") || n <= 20) return (double) n;
+                  return null;
+              }
+
+              private static String join(List<String> t, int from) {
+                  StringBuilder sb = new StringBuilder();
+                  for (int k = from; k < t.size(); k++) sb.append(sb.length() > 0 ? " " : "").append(t.get(k));
+                  return sb.toString();
+              }
+
+              /** أوامر صوتية: "skip" أو "back" أو "undo" أو "stop" أو null. */
+              public static String command(String spoken) {
+                  String s = normalize(spoken);
+                  if (s.matches("غائب|غايب|غائبه|غايبه|absent|تخطي|التالي|فوت|بعدو|suivant")) return "skip";
+                  if (s.matches("ارجع|رجوع|ولي|السابق|precedent|retour")) return "back";
+                  if (s.matches("امسح|الغاء|الغي|غلط|خطا|annuler|efface")) return "undo";
+                  if (s.matches("توقف|حبس|قف|خلاص|stop")) return "stop";
+                  return null;
+              }
+          }
+          EOF_F
+          cat > app/src/main/java/dz/nokat/voice/MainActivity.java <<'EOF_F'
+          package dz.nokat.voice;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.database.Cursor;
+          import android.graphics.Color;
+          import android.media.AudioManager;
+          import android.media.ToneGenerator;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.provider.OpenableColumns;
+          import android.speech.RecognitionListener;
+          import android.speech.RecognizerIntent;
+          import android.speech.SpeechRecognizer;
+          import android.speech.tts.TextToSpeech;
+          import android.speech.tts.UtteranceProgressListener;
+          import android.text.InputType;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.view.WindowManager;
+          import android.widget.*;
+
+          import java.io.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              private static final int OPEN = 1, CREATE = 2, MIC = 3;
+              private static final int GREEN = 0xFF0B6B4F, RED = 0xFFB3261E, MARK = 0xFFFFE9A8;
+
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private Core.Book book;
+              private Core.Sheet sheet;
+              private int colPos = 0, index = 0;
+              private boolean listening = false;
+              private int session = 0, silent = 0;
+              private SpeechRecognizer recognizer;
+              private TextToSpeech tts;
+              private boolean ttsReady = false;
+              private ToneGenerator tone;
+              private SharedPreferences prefs;
+              private final ArrayList<Object[]> history = new ArrayList<>();
+
+              private Spinner sheetSpin, colSpin, langSpin;
+              private TextView current, status;
+              private Button mic;
+              private CheckBox speak;
+              private ListView list;
+              private BaseAdapter adapter;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  prefs = getSharedPreferences("state", MODE_PRIVATE);
+                  tone = new ToneGenerator(AudioManager.STREAM_MUSIC, 80);
+                  tts = new TextToSpeech(this, code -> {
+                      if (code != TextToSpeech.SUCCESS) return;
+                      ttsReady = tts.setLanguage(new Locale("ar")) >= 0;
+                      tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                          @Override public void onStart(String id) {}
+                          @Override public void onDone(String id) { resume(id); }
+                          @Override public void onError(String id) { resume(id); }
+                      });
+                  });
+                  buildUi();
+                  File f = work();
+                  if (f.exists()) {
+                      try (InputStream in = new FileInputStream(f)) {
+                          show(new Core.Book(Core.readAll(in)), prefs.getInt("sheet", 0), prefs.getInt("col", 0), prefs.getInt("index", 0));
+                      } catch (Exception e) {
+                          alert("تعذر فتح الملف المحفوظ: " + e.getMessage());
+                      }
+                  }
+              }
+
+              private File work() { return new File(getFilesDir(), "work.xlsx"); }
+
+              // ───────────── الواجهة ─────────────
+
+              private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+              private Button button(String text, View.OnClickListener l) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setAllCaps(false);
+                  b.setOnClickListener(l);
+                  return b;
+              }
+
+              private LinearLayout row(View... views) {
+                  LinearLayout r = new LinearLayout(this);
+                  for (View v : views) r.addView(v, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+                  return r;
+              }
+
+              private void buildUi() {
+                  LinearLayout root = new LinearLayout(this);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+                  root.setPadding(dp(10), dp(6), dp(10), dp(6));
+                  root.setFitsSystemWindows(true);
+
+                  root.addView(row(button("📂 استيراد ملف", v -> askImport()), button("💾 تصدير الملف", v -> export())));
+                  sheetSpin = new Spinner(this);
+                  colSpin = new Spinner(this);
+                  root.addView(row(sheetSpin, colSpin));
+
+                  current = new TextView(this);
+                  current.setTextSize(22);
+                  current.setGravity(Gravity.CENTER);
+                  current.setPadding(dp(8), dp(10), dp(8), dp(10));
+                  current.setBackgroundColor(MARK);
+                  current.setTextColor(Color.BLACK);
+                  current.setText("استورد ملف حجز النقاط (xlsx)");
+                  root.addView(current);
+
+                  list = new ListView(this);
+                  root.addView(list, new LinearLayout.LayoutParams(-1, 0, 1));
+
+                  status = new TextView(this);
+                  status.setGravity(Gravity.CENTER);
+                  status.setTextSize(16);
+                  root.addView(status);
+
+                  mic = button("🎤 ابدأ الإملاء", v -> { if (listening) stopListening(); else startListening(); });
+                  mic.setTextSize(22);
+                  mic.setTextColor(Color.WHITE);
+                  mic.setBackgroundColor(GREEN);
+                  root.addView(mic, new LinearLayout.LayoutParams(-1, dp(64)));
+
+                  root.addView(row(button("⬆ السابق", v -> act("back")), button("غائب / تخطي", v -> act("skip")),
+                          button("↶ تراجع", v -> act("undo")), button("✎ يدوي", v -> manual())));
+
+                  speak = new CheckBox(this);
+                  speak.setText("إعادة نطق النقطة");
+                  speak.setChecked(prefs.getBoolean("speak", true));
+                  speak.setOnCheckedChangeListener((v, on) -> prefs.edit().putBoolean("speak", on).apply());
+                  langSpin = new Spinner(this);
+                  langSpin.setAdapter(spinAdapter(Arrays.asList("النطق بالعربية", "النطق بالفرنسية")));
+                  langSpin.setSelection(prefs.getInt("lang", 0));
+                  root.addView(row(speak, langSpin));
+                  setContentView(root);
+
+                  AdapterView.OnItemSelectedListener l = new AdapterView.OnItemSelectedListener() {
+                      @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                          if (book == null) return;
+                          if (p == sheetSpin && book.sheets.get(pos) != sheet) {
+                              stopListening();
+                              sheet = book.sheets.get(pos);
+                              colPos = 0;
+                              index = 0;
+                              fillColumns();
+                              refresh();
+                          } else if (p == colSpin && pos != colPos) {
+                              stopListening();
+                              colPos = pos;
+                              index = 0;
+                              refresh();
+                          }
+                      }
+                      @Override public void onNothingSelected(AdapterView<?> p) {}
+                  };
+                  sheetSpin.setOnItemSelectedListener(l);
+                  colSpin.setOnItemSelectedListener(l);
+
+                  adapter = new BaseAdapter() {
+                      @Override public int getCount() { return sheet == null ? 0 : sheet.students.size(); }
+                      @Override public Object getItem(int i) { return sheet.students.get(i); }
+                      @Override public long getItemId(int i) { return i; }
+                      @Override public View getView(int i, View old, ViewGroup parent) {
+                          TextView name, grade;
+                          LinearLayout r = (LinearLayout) old;
+                          if (r == null) {
+                              r = new LinearLayout(MainActivity.this);
+                              r.setPadding(dp(8), dp(9), dp(8), dp(9));
+                              name = new TextView(MainActivity.this);
+                              name.setTextSize(17);
+                              grade = new TextView(MainActivity.this);
+                              grade.setTextSize(19);
+                              grade.setGravity(Gravity.CENTER);
+                              r.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+                              r.addView(grade, new LinearLayout.LayoutParams(dp(70), -2));
+                          } else {
+                              name = (TextView) r.getChildAt(0);
+                              grade = (TextView) r.getChildAt(1);
+                          }
+                          Core.Student s = sheet.students.get(i);
+                          String g = s.values.get(sheet.cols.get(colPos));
+                          name.setText((i + 1) + ". " + s.name);
+                          grade.setText(g == null || g.isEmpty() ? "—" : g);
+                          r.setBackgroundColor(i == index ? MARK : Color.TRANSPARENT);
+                          int color = i == index ? Color.BLACK : (getResources().getConfiguration().uiMode & 0x30) == 0x20 ? Color.WHITE : Color.BLACK;
+                          name.setTextColor(color);
+                          grade.setTextColor(color);
+                          return r;
+                      }
+                  };
+                  list.setAdapter(adapter);
+                  list.setOnItemClickListener((p, v, i, id) -> {
+                      boolean was = listening;
+                      stopListening();
+                      index = i;
+                      refresh();
+                      if (was) startListening();
+                  });
+              }
+
+              private ArrayAdapter<String> spinAdapter(List<String> items) {
+                  ArrayAdapter<String> a = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, items);
+                  a.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+                  return a;
+              }
+
+              private void fillColumns() {
+                  colSpin.setAdapter(spinAdapter(sheet.labels));
+                  colSpin.setSelection(colPos);
+              }
+
+              private void show(Core.Book b, int s, int c, int i) {
+                  book = b;
+                  history.clear();
+                  sheet = b.sheets.get(Math.min(s, b.sheets.size() - 1));
+                  colPos = Math.min(c, sheet.cols.size() - 1);
+                  index = Math.min(i, sheet.students.size() - 1);
+                  List<String> names = new ArrayList<>();
+                  for (Core.Sheet sh : b.sheets) names.add(sh.title.isEmpty() ? sh.name : sh.title);
+                  sheetSpin.setAdapter(spinAdapter(names));
+                  sheetSpin.setSelection(b.sheets.indexOf(sheet));
+                  fillColumns();
+                  refresh();
+              }
+
+              private void refresh() {
+                  if (sheet == null) return;
+                  Core.Student s = sheet.students.get(index);
+                  String g = s.values.get(sheet.cols.get(colPos));
+                  current.setText((index + 1) + " / " + sheet.students.size() + "\n" + s.name + "\n" + (g == null || g.isEmpty() ? "—" : g));
+                  adapter.notifyDataSetChanged();
+                  list.smoothScrollToPositionFromTop(index, dp(80));
+                  prefs.edit().putInt("sheet", book.sheets.indexOf(sheet)).putInt("col", colPos).putInt("index", index).apply();
+              }
+
+              private void alert(String msg) {
+                  new AlertDialog.Builder(this).setMessage(msg).setPositiveButton("حسنا", null).show();
+              }
+
+              // ───────────── الملفات ─────────────
+
+              private void askImport() {
+                  stopListening();
+                  if (!prefs.getBoolean("dirty", false)) { pick(); return; }
+                  new AlertDialog.Builder(this).setMessage("توجد نقاط لم تصدرها بعد. استيراد ملف جديد يمسحها. هل تريد المتابعة؟")
+                          .setPositiveButton("متابعة", (d, w) -> pick()).setNegativeButton("إلغاء", null).show();
+              }
+
+              private void pick() {
+                  Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("*/*");
+                  startActivityForResult(i, OPEN);
+              }
+
+              private void export() {
+                  if (book == null) return;
+                  stopListening();
+                  Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                  i.addCategory(Intent.CATEGORY_OPENABLE);
+                  i.setType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+                  i.putExtra(Intent.EXTRA_TITLE, prefs.getString("name", "points.xlsx"));
+                  startActivityForResult(i, CREATE);
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  if (res != RESULT_OK || data == null || data.getData() == null) return;
+                  Uri uri = data.getData();
+                  try {
+                      if (req == OPEN) {
+                          byte[] bytes;
+                          try (InputStream in = getContentResolver().openInputStream(uri)) { bytes = Core.readAll(in); }
+                          Core.Book b = new Core.Book(bytes);
+                          write(bytes);
+                          String name = "points.xlsx";
+                          try (Cursor c = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                              if (c != null && c.moveToFirst()) name = c.getString(0);
+                          }
+                          prefs.edit().putString("name", name).putBoolean("dirty", false).apply();
+                          show(b, 0, 0, 0);
+                          status.setText("تم الاستيراد. اختر القسم والخانة ثم ابدأ الإملاء");
+                      } else if (req == CREATE && book != null) {
+                          try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) { out.write(book.save()); }
+                          prefs.edit().putBoolean("dirty", false).apply();
+                          status.setText("تم التصدير ✔");
+                      }
+                  } catch (Exception e) {
+                      alert("خطأ: " + e.getMessage());
+                  }
+              }
+
+              private void write(byte[] bytes) throws IOException {
+                  File tmp = new File(getFilesDir(), "work.tmp");
+                  try (FileOutputStream out = new FileOutputStream(tmp)) {
+                      out.write(bytes);
+                      out.getFD().sync();
+                  }
+                  if (!tmp.renameTo(work())) throw new IOException("تعذر الحفظ");
+              }
+
+              // ───────────── إدخال النقاط ─────────────
+
+              private boolean put(Core.Student s, String col, String value) {
+                  try {
+                      book.set(sheet, s, col, value);
+                      write(book.save());
+                      prefs.edit().putBoolean("dirty", true).apply();
+                      return true;
+                  } catch (Exception e) {
+                      stopListening();
+                      alert("لم تحفظ النقطة: " + e.getMessage());
+                      return false;
+                  }
+              }
+
+              /** يكتب النقطة ثم ينزل للتلميذ التالي. يرجع false عند نهاية القائمة. */
+              private boolean enter(String grade) {
+                  Core.Student s = sheet.students.get(index);
+                  String col = sheet.cols.get(colPos);
+                  String old = s.values.get(col);
+                  if (!put(s, col, grade)) return false;
+                  history.add(new Object[]{sheet, index, colPos, old == null ? "" : old});
+                  status.setText("✔ " + s.name + " : " + grade);
+                  return next();
+              }
+
+              private boolean next() {
+                  boolean more = index < sheet.students.size() - 1;
+                  if (more) index++;
+                  refresh();
+                  if (!more) {
+                      stopListening();
+                      status.setText("انتهى القسم ✔ لا تنس تصدير الملف");
+                  }
+                  return more;
+              }
+
+              private void act(String command) {
+                  if (book == null) return;
+                  boolean was = listening;
+                  stopListening();
+                  boolean go = run(command);
+                  if (was && go) startListening();
+              }
+
+              private boolean run(String command) {
+                  if (command.equals("stop")) { stopListening(); return false; }
+                  if (command.equals("skip")) return next();
+                  if (command.equals("back")) {
+                      if (index > 0) index--;
+                  } else if (command.equals("undo")) {
+                      if (history.isEmpty()) { status.setText("لا يوجد ما يمكن التراجع عنه"); return true; }
+                      Object[] h = history.remove(history.size() - 1);
+                      if (h[0] != sheet) { status.setText("آخر نقطة كانت في قسم آخر"); history.add(h); return true; }
+                      index = (Integer) h[1];
+                      colPos = (Integer) h[2];
+                      colSpin.setSelection(colPos);
+                      put(sheet.students.get(index), sheet.cols.get(colPos), (String) h[3]);
+                      status.setText("تم التراجع");
+                  }
+                  refresh();
+                  return true;
+              }
+
+              private void manual() {
+                  if (book == null) return;
+                  stopListening();
+                  EditText e = new EditText(this);
+                  e.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+                  new AlertDialog.Builder(this).setTitle(sheet.students.get(index).name).setView(e)
+                          .setPositiveButton("حفظ", (d, w) -> {
+                              String g = Core.grade(e.getText().toString());
+                              if (g == null) alert("النقطة يجب أن تكون بين 0 و20 (بأرباع النقطة)");
+                              else enter(g);
+                          })
+                          .setNeutralButton("مسح الخانة", (d, w) -> { put(sheet.students.get(index), sheet.cols.get(colPos), ""); refresh(); })
+                          .setNegativeButton("إلغاء", null).show();
+              }
+
+              // ───────────── التعرف على الصوت ─────────────
+
+              private void startListening() {
+                  if (book == null) return;
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MIC);
+                      return;
+                  }
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      alert("خدمة التعرف على الصوت غير موجودة. ثبت أو فعل تطبيق Google.");
+                      return;
+                  }
+                  listening = true;
+                  silent = 0;
+                  mic.setText("⏹ إيقاف");
+                  mic.setBackgroundColor(RED);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  listen();
+              }
+
+              private void stopListening() {
+                  listening = false;
+                  session++;
+                  handler.removeCallbacksAndMessages(null);
+                  if (tts != null) tts.stop();
+                  release();
+                  mic.setText("🎤 ابدأ الإملاء");
+                  mic.setBackgroundColor(GREEN);
+                  getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              }
+
+              private void release() {
+                  if (recognizer != null) {
+                      recognizer.destroy();
+                      recognizer = null;
+                  }
+              }
+
+              private void listen() {
+                  if (!listening) return;
+                  release();
+                  final int id = ++session;
+                  recognizer = SpeechRecognizer.createSpeechRecognizer(this);
+                  recognizer.setRecognitionListener(new RecognitionListener() {
+                      @Override public void onReadyForSpeech(Bundle b) { if (id == session) mic.setText("⏹ تكلم الآن…"); }
+                      @Override public void onBeginningOfSpeech() {}
+                      @Override public void onRmsChanged(float v) {}
+                      @Override public void onBufferReceived(byte[] b) {}
+                      @Override public void onEndOfSpeech() { if (id == session) mic.setText("⏹ …"); }
+                      @Override public void onPartialResults(Bundle b) {}
+                      @Override public void onEvent(int t, Bundle b) {}
+                      @Override public void onResults(Bundle b) {
+                          if (id != session) return;
+                          silent = 0;
+                          heard(b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION));
+                      }
+                      @Override public void onError(int code) {
+                          if (id != session) return;
+                          if (code == SpeechRecognizer.ERROR_NO_MATCH || code == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                                  || code == SpeechRecognizer.ERROR_CLIENT || code == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) {
+                              if (++silent < 12) { handler.postDelayed(MainActivity.this::listen, 300); return; }
+                              stopListening();
+                              status.setText("توقف الإملاء لعدم سماع أي صوت");
+                              return;
+                          }
+                          stopListening();
+                          status.setText(code == SpeechRecognizer.ERROR_NETWORK || code == SpeechRecognizer.ERROR_NETWORK_TIMEOUT
+                                  ? "لا يوجد اتصال. شغل الإنترنت أو ثبت اللغة للاستعمال دون اتصال"
+                                  : "تعذر التعرف على الصوت (رمز " + code + ")");
+                      }
+                  });
+                  Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                  String lang = langSpin.getSelectedItemPosition() == 1 ? "fr-FR" : "ar-DZ";
+                  prefs.edit().putInt("lang", langSpin.getSelectedItemPosition()).apply();
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang);
+                  i.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5);
+                  i.putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, getPackageName());
+                  recognizer.startListening(i);
+              }
+
+              private void heard(ArrayList<String> results) {
+                  if (results != null) {
+                      for (String r : results) {
+                          String command = Core.command(r);
+                          if (command != null) {
+                              if (run(command)) later();
+                              return;
+                          }
+                          String g = Core.grade(r);
+                          if (g != null) {
+                              boolean more = enter(g);
+                              confirm(g, more);
+                              return;
+                          }
+                      }
+                      if (!results.isEmpty()) {
+                          status.setText("لم أفهم: «" + results.get(0) + "» أعد النقطة");
+                          tone.startTone(ToneGenerator.TONE_PROP_NACK, 300);
+                      }
+                  }
+                  later();
+              }
+
+              private void later() { handler.postDelayed(this::listen, 350); }
+
+              /** تأكيد النقطة صوتيا، ثم العودة للاستماع حتى لا يسمع التطبيق نفسه. */
+              private void confirm(String grade, boolean more) {
+                  release();
+                  if (speak.isChecked() && ttsReady) {
+                      final int id = ++session;
+                      tts.speak(grade.replace(".", " فاصل "), TextToSpeech.QUEUE_FLUSH, null, String.valueOf(id));
+                      if (more) handler.postDelayed(() -> resume(String.valueOf(id)), 6000);
+                  } else {
+                      tone.startTone(ToneGenerator.TONE_PROP_ACK, 150);
+                      if (more) later();
+                  }
+              }
+
+              private void resume(String id) {
+                  handler.post(() -> {
+                      if (listening && id.equals(String.valueOf(session))) listen();
+                  });
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int req, String[] p, int[] r) {
+                  if (req == MIC && r.length > 0 && r[0] == PackageManager.PERMISSION_GRANTED) startListening();
+                  else if (req == MIC) alert("يجب السماح باستعمال الميكروفون من إعدادات التطبيق");
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  if (listening) stopListening();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  release();
+                  tts.shutdown();
+                  tone.release();
+                  super.onDestroy();
+              }
+          }
+          EOF_F
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nokat-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
